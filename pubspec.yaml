@@ -2,7 +2,7 @@ name: yet_another_lint
 description: Highly opinionated set of Dart / Flutter linter rules
 homepage: https://github.com/notDmDrl/yet_another_lint
 repository: https://github.com/notDmDrl/yet_another_lint
-version: 1.0.18
+version: 1.0.19
 
 publish_to: none
 
@@ -15,4 +15,4 @@ environment:
 
 dev_dependencies:
   http: any
-  intl: any
+  yaml: any

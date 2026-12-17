@@ -1,105 +1,214 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
-import 'package:collection/collection.dart';
 import 'package:http/http.dart' as http;
-import 'package:intl/intl.dart';
-import 'package:path/path.dart' as path;
-
-final Uri _rulesUrl = Uri.parse(
-  'https://github.com/dart-lang/sdk/tree-commit-info/main/pkg/linter/lib/src/rules',
-);
-final Uri _pubRulesUrl = Uri.parse(
-  'https://github.com/dart-lang/sdk/tree-commit-info/main/pkg/linter/lib/src/rules/pub',
-);
-
-final String _allRulesYaml = path.join('lib', 'all_rules.yaml');
-final _dateFormat = DateFormat('dd/MM/yyyy');
+import 'package:yaml/yaml.dart';
 
 /// Script used to update `lib/all_rules.yaml`
 ///
-/// https://github.com/dart-lang/sdk/commit/17a1b9999108c9cfb2c5b0cd227d3392acc8adeb
-Future<void> main() async {
-  stdout.writeln('Updating all_rules.yaml');
-  final (Iterable<String>, Iterable<String>) rules = await (_pullUrl(_rulesUrl), _pullUrl(_pubRulesUrl)).wait;
+/// Regenerates `lib/all_rules.yaml` from the lint names and states of the
+/// installed SDK's own commit, checks the result with that SDK's analyzer, and
+/// lists what `lib/defaults.yaml` is missing or still enables.
+///
+/// `dart run tool/pull_all.dart [--ref <dart-lang/sdk git ref>]`
+///
+/// See https://github.com/dart-lang/sdk/commit/17a1b9999108c9cfb2c5b0cd227d3392acc8adeb.
+Future<void> main(List<String> args) async {
+  final String ref = switch (args) {
+    ['--ref', final String ref] => ref,
+    _ => SdkLints.installedRef,
+  };
+  final Map<String, LintState> lints = await SdkLints(ref).fetch();
+  final List<String> listed = [
+    for (final MapEntry(:key, :value) in lints.entries)
+      if (value.isListed) key,
+  ]..sort();
+  final String rules = AllRules.render(listed, ref);
 
-  final List<String> allRules = [...rules.$1, ...rules.$2].sortedBy((e) => e);
-  if (allRules.isEmpty) {
-    stderr.writeln('Failed to retrieve latest rules');
-    exit(0);
+  final List<String> rejected = await LocalAnalyzer.rejectionsIn(rules);
+  if (rejected.isNotEmpty) {
+    stderr.writeln('The installed analyzer rejects:\n${rejected.join('\n')}');
+    exitCode = 1;
+
+    return;
   }
+  await File(AllRules.path).writeAsString(rules);
 
+  final (:List<String> missing, :List<String> stale) = await Defaults.diff(
+    listed,
+  );
   stdout
-    ..writeln('Got latest rules')
-    ..writeln('Regenerating lib/all_rules.yaml');
-
-  final buffer = StringBuffer('# Auto-generated options enabling all lints from $_rulesUrl and $_pubRulesUrl')
-    ..writeln();
-  final String now = _dateFormat.format(DateTime.now());
-  buffer
-    ..writeln('# Last check: $now (DD/MM/YYYY)')
-    ..writeln('linter:')
-    ..writeln('  rules:');
-  for (final rule in allRules) {
-    buffer.writeln('    - $rule');
-  }
-
-  final rulesFile = File(_allRulesYaml);
-  await rulesFile.writeAsString(buffer.toString());
-
-  stdout.writeln('Done');
+    ..writeln('${listed.length} lints from dart-lang/sdk@$ref')
+    ..writeln('Missing from defaults.yaml: ${missing.join(', ')}')
+    ..writeln('In defaults.yaml, not generated: ${stale.join(', ')}');
 }
 
-Future<Iterable<String>> _pullUrl(Uri uri) async {
-  try {
-    final http.Response(:String body) = await http.get(
-      uri,
-      headers: const {'Accept': 'application/json'},
+/// A lint's state in `messages.yaml`.
+enum LintState({
+  /// Whether `all_rules.yaml` lists lints in this state.
+  required final bool isListed,
+}) {
+  stable(isListed: true),
+  experimental(isListed: true),
+  testing(isListed: true),
+  deprecated(isListed: false),
+  removed(isListed: false),
+  internal(isListed: false);
+
+  /// The current state: the last one [state] lists, since `messages.yaml`
+  /// keeps them in release order. An unknown state throws.
+  static LintState of(YamlMap state) => values.byName(state.keys.last as String);
+}
+
+/// The lints of one dart-lang/sdk commit, read from the `linter` package's
+/// sources there.
+final class const SdkLints(
+  /// A git ref of dart-lang/sdk: a commit, tag or branch.
+  final String ref,
+) {
+  /// The commit the running SDK was built from. Flutter can roll the SDK
+  /// between tags, so the version tag may be older.
+  static String get installedRef => File.fromUri(
+    File(Platform.resolvedExecutable).uri.resolve('../revision'),
+  ).readAsStringSync().trim();
+
+  static final _name = RegExp(r"static const String \w+ =\s*'(\w+)';");
+
+  /// Every lint name in `lint_names.g.dart`, with its state from
+  /// `messages.yaml`. Throws if a lint has no state.
+  Future<Map<String, LintState>> fetch() async {
+    final (String names, String messages) = await (
+      _read('lib/src/lint_names.g.dart'),
+      _read('messages.yaml'),
+    ).wait;
+
+    final codes = (loadYaml(messages) as YamlMap)['LinterLintCode'] as YamlMap;
+    final states = <String, LintState>{};
+    for (final MapEntry(:key, :value) in codes.entries) {
+      if (value case {'type': 'lint', 'state': final YamlMap state}) {
+        // A lint's other codes share its name through `sharedName`.
+        final String name = switch (value) {
+          {'sharedName': final String shared} => shared,
+          _ => key as String,
+        };
+        states[_normalized(name)] = LintState.of(state);
+      }
+    }
+
+    return {
+      for (final RegExpMatch match in _name.allMatches(names))
+        match[1]!: states[_normalized(match[1]!)] ?? (throw StateError('No state for ${match[1]} in $ref')),
+    };
+  }
+
+  /// `messages.yaml` keys are camelCase and lint names snake_case, which
+  /// split around digits differently (`linesLongerThan80Chars`).
+  static String _normalized(String name) => name.replaceAll('_', '').toLowerCase();
+
+  Future<String> _read(String path) async {
+    final Uri uri = .https(
+      'raw.githubusercontent.com',
+      '/dart-lang/sdk/$ref/pkg/linter/$path',
     );
-    final Map<String, dynamic> json = await Isolate.run(
-      () => jsonDecode(body) as Map<String, dynamic>,
+    final http.Response response = await http.get(uri);
+    if (response.statusCode != HttpStatus.ok) {
+      throw HttpException('${response.statusCode}', uri: uri);
+    }
+
+    return response.body;
+  }
+}
+
+/// `lib/all_rules.yaml`.
+abstract final class AllRules() {
+  static const path = 'lib/all_rules.yaml';
+
+  static String render(List<String> rules, String ref) => [
+    '# Generated by tool/pull_all.dart: the stable, experimental and testing',
+    '# lints of dart-lang/sdk@$ref.',
+    'linter:',
+    '  rules:',
+    for (final String rule in rules) '    - $rule',
+    '',
+  ].join('\n');
+}
+
+/// The installed SDK's analyzer, run over a throwaway package.
+abstract final class LocalAnalyzer() {
+  static const _rejections = {
+    'UNDEFINED_LINT',
+    'DEPRECATED_LINT',
+    'DEPRECATED_LINT_WITH_REPLACEMENT',
+    'REMOVED_LINT',
+    'REPLACED_LINT',
+  };
+
+  /// The analyzer's messages about lints in [options] that it doesn't know,
+  /// or that the installed SDK deprecated or removed. It only checks states
+  /// against a resolved package's SDK constraint, hence the pubspec and
+  /// `pub get`.
+  static Future<List<String>> rejectionsIn(String options) async {
+    final Directory folder = await Directory.systemTemp.createTemp('lints');
+    try {
+      await (
+        File('${folder.path}/pubspec.yaml').writeAsString(
+          'name: lints_check\nenvironment:\n  sdk: ^${Platform.version.split(' ').first}\n',
+        ),
+        File('${folder.path}/analysis_options.yaml').writeAsString(options),
+        File('${folder.path}/main.dart').writeAsString('void main() {}\n'),
+      ).wait;
+      final ProcessResult resolved = await _dart(
+        ['pub', 'get', '--offline'],
+        folder,
+      );
+      if (resolved.exitCode != 0) {
+        throw ProcessException('dart', ['pub', 'get'], '${resolved.stderr}');
+      }
+
+      final ProcessResult analyzed = await _dart(
+        ['analyze', '--format=machine', '.'],
+        folder,
+      );
+
+      return [
+        for (final String line in LineSplitter.split('${analyzed.stdout}'))
+          if (line.split('|') case [_, _, final String code, ..., final String message] when _rejections.contains(code))
+            message,
+      ];
+    } finally {
+      await folder.delete(recursive: true);
+    }
+  }
+
+  static Future<ProcessResult> _dart(List<String> args, Directory folder) => Process.run(
+    Platform.resolvedExecutable,
+    args,
+    workingDirectory: folder.path,
+  );
+}
+
+/// `lib/defaults.yaml`, which lists every lint by hand.
+abstract final class Defaults() {
+  static const path = 'lib/defaults.yaml';
+
+  static final _rule = RegExp(r'^    - (\w+)', multiLine: true);
+
+  /// Generated lints [path] doesn't mention, and lints it mentions that
+  /// weren't generated.
+  static Future<({List<String> missing, List<String> stale})> diff(
+    List<String> generated,
+  ) async {
+    final Set<String> mentioned = {
+      for (final RegExpMatch match in _rule.allMatches(
+        await File(path).readAsString(),
+      ))
+        match[1]!.toLowerCase(),
+    };
+    final Set<String> known = generated.toSet();
+
+    return (
+      missing: [...generated.where((rule) => !mentioned.contains(rule))],
+      stale: [...mentioned.where((rule) => !known.contains(rule))],
     );
-
-    final entries = json['entries'] as Map<String, dynamic>;
-
-    return entries.keys
-        .map((e) => e.replaceAll('.dart', ''))
-        // needs renaming
-        .map((e) => e.replaceAll('remove_deprecations_in_breaking_version', 'remove_deprecations_in_breaking_versions'))
-        .where(
-          (e) => switch (e) {
-            'analyzer_element_model_tracking' ||
-            'analyzer_public_api' ||
-            'pub' ||
-            'analyzer_v1_ast_use' ||
-            // deprecated
-            'always_require_non_null_named_parameters' ||
-            'avoid_null_checks_in_equality_operators' ||
-            'avoid_as' ||
-            'avoid_public_typedef_functions' ||
-            'avoid_returning_null_for_future' ||
-            'avoid_returning_null' ||
-            'avoid_unstable_final_fields' ||
-            'enable_null_safety' ||
-            'invariant_booleans' ||
-            'iterable_contains_unrelated_type' ||
-            'list_remove_unrelated_type' ||
-            'one_member_abstracts' ||
-            'package_api_docs' ||
-            'prefer_bool_in_asserts' ||
-            'prefer_equal_for_default_values' ||
-            'prefer_final_parameters' ||
-            'super_goes_last' ||
-            'unnecessary_await_in_return' ||
-            'unsafe_html' ||
-            'use_if_null_to_convert_nulls_to_bools' => false,
-            _ => true,
-          },
-        );
-  } on Exception catch (e) {
-    stderr.writeln('Failed to get $uri ($e)');
-
-    return {};
   }
 }

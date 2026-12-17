@@ -99,9 +99,9 @@ linter:
     - avoid_init_to_null
     - avoid_js_rounded_ints
     - avoid_multiple_declarations_per_line
+    - avoid_parentheses_in_comment_references
     - avoid_positional_boolean_parameters
     - avoid_print
-    - avoid_private_typedef_functions
     - avoid_redundant_argument_values
     - avoid_relative_lib_imports
     - avoid_renaming_method_parameters
@@ -145,7 +145,6 @@ linter:
     - empty_container_bodies
     - empty_statements
     - eol_at_end_of_file
-    - erase_dart_type_extension_types
     - exhaustive_cases
     - file_names
     - future_sync_value
@@ -176,7 +175,7 @@ linter:
     - no_literal_bool_comparisons
     - no_logic_in_create_state
     - no_raw_types
-    - no_runtimeType_toString
+    - no_runtimetype_tostring
     - no_self_assignments
     - no_wildcard_variable_uses
     - non_constant_identifier_names
@@ -205,7 +204,7 @@ linter:
     - prefer_final_fields
     - prefer_final_in_for_each
     - prefer_final_locals
-    - prefer_for_elements_to_map_fromIterable
+    - prefer_for_elements_to_map_fromiterable
     - prefer_function_declarations_over_variables
     - prefer_generic_function_type_aliases
     - prefer_if_elements_to_conditional_expressions
@@ -217,7 +216,7 @@ linter:
     - prefer_is_empty
     - prefer_is_not_empty
     - prefer_is_not_operator
-    - prefer_iterable_whereType
+    - prefer_iterable_wheretype
     - prefer_mixin
     - prefer_null_aware_method_calls
     - prefer_null_aware_operators
